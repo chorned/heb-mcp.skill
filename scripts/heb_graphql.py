@@ -33,7 +33,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 
 # Persisted Query Hashes discovered from H-E-B's frontend (via texas-grocery-mcp)
 PERSISTED_QUERIES = {
-    "cartEstimated": "2c83f0b9d0c1dc14b4454f73f0dd692afbff44006a96471c79eba43d8d97d7fa",
+    "cartEstimated": "b087b18299e89e34235734b280ce31a1a50b590279f0ec1dabfb001116b2b0eb",
     "cartItemV2": "66278b4e6fdbccec5955524e4d0f5867b382400ed4f671a2d43522c0b2424a8f",
     "CouponClip": "88b18ac22cee98372428d9a91d759ffb5e919026ee61c747f9f88d11336b846b",
     "SelectPickupFulfillment": "8fa3c683ee37ad1bab9ce22b99bd34315b2a89cfc56208d63ba9efc0c49a6323",
@@ -80,11 +80,16 @@ class HEBCheckoutGateError(HEBClientError):
 class HEBGraphQLClient:
     """Client for H-E-B GraphQL API using harvested session cookies."""
 
-    def __init__(self, endpoint: str = HEB_GRAPHQL_ENDPOINT, store_id: str = "639"):
-        self.endpoint = endpoint
+    def __init__(self, endpoint: Any = HEB_GRAPHQL_ENDPOINT, store_id: str = "639", session: Optional[SessionState] = None):
+        if hasattr(endpoint, "cookies") or (isinstance(endpoint, object) and hasattr(endpoint, "is_authenticated")):
+            # endpoint was passed as a SessionState object
+            self._session_state = endpoint
+            self.endpoint = HEB_GRAPHQL_ENDPOINT
+        else:
+            self.endpoint = endpoint or HEB_GRAPHQL_ENDPOINT
+            self._session_state = session
         self.store_id = store_id or os.environ.get("HEB_STORE_ID", "639")
         self.harvester = CDPSessionHarvester()
-        self._session_state: Optional[SessionState] = None
 
     def get_session(self, force_refresh: bool = False) -> SessionState:
         """Retrieves active session state using the CDP/Rookiepy harvester."""
@@ -373,6 +378,8 @@ class HEBGraphQLClient:
             "items": normalized_items,
             "raw_cart": cart_v2,
         }
+
+    get_cart = cart_get
 
     def cart_add(
         self,
@@ -993,6 +1000,9 @@ def cart_get(store_id: str = "639") -> Dict[str, Any]:
     """Retrieves current cart items via persisted query cartEstimated."""
     client = HEBGraphQLClient(store_id=store_id)
     return client.cart_get()
+
+
+get_cart = cart_get
 
 
 def cart_add(

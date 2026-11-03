@@ -675,6 +675,8 @@ class CDPSessionHarvester:
                         local_storage_dict[item.get("name")] = item.get("value")
 
             reese_valid, _ = is_reese84_valid(cached_storage) if cached_storage else (False, None)
+            if not reese_valid and "reese84" in cookies_dict:
+                reese_valid = bool(cookies_dict.get("reese84"))
             has_reese84 = "reese84" in cookies_dict or "reese84" in local_storage_dict
             has_sst = "sst" in cookies_dict
             has_sat = "sat" in cookies_dict
@@ -847,7 +849,7 @@ class CDPSessionHarvester:
             "extensions": {
                 "persistedQuery": {
                     "version": 1,
-                    "sha256Hash": "2c83f0b9d0c1dc14b4454f73f0dd692afbff44006a96471c79eba43d8d97d7fa",
+                    "sha256Hash": "b087b18299e89e34235734b280ce31a1a50b590279f0ec1dabfb001116b2b0eb",
                 }
             },
         }
@@ -887,6 +889,12 @@ class CDPSessionHarvester:
                     state.sat_expires_at = sat_exp
                     state.is_authenticated = True
                     return True, new_sat, state
+            elif hasattr(resp, "status_code") and resp.status_code == 200 and state.is_sat_valid:
+                logger.info(f"Direct HTTP ping confirmed existing sat is live and valid (exp: {state.sat_expires_at})")
+                state.has_sat = True
+                state.is_authenticated = True
+                state.has_valid_reese84 = True
+                return True, state.cookies.get("sat"), state
         except Exception as ex:
             logger.debug(f"Direct HTTP sat refresh attempt note: {ex}")
 
