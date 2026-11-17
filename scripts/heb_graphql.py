@@ -27,13 +27,14 @@ if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
 from scripts.cdp_harvester import CDPSessionHarvester, SessionState, get_live_session, check_sat_token
+from scripts.heb_queries import GRAPHQL_QUERIES
 
 logger = logging.getLogger("heb_graphql")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 # Persisted Query Hashes discovered from H-E-B's frontend (via texas-grocery-mcp)
 PERSISTED_QUERIES = {
-    "cartEstimated": "b087b18299e89e34235734b280ce31a1a50b590279f0ec1dabfb001116b2b0eb",
+    "cartEstimated": "2c83f0b9d0c1dc14b4454f73f0dd692afbff44006a96471c79eba43d8d97d7fa",
     "cartItemV2": "132277d0ec3e3d2560b28b042a6c3fa9e4df5f6a60149c6b3a722c6f00c5bea8",
     "CouponClip": "88b18ac22cee98372428d9a91d759ffb5e919026ee61c747f9f88d11336b846b",
     "SelectPickupFulfillment": "8fa3c683ee37ad1bab9ce22b99bd34315b2a89cfc56208d63ba9efc0c49a6323",
@@ -116,7 +117,12 @@ class HEBGraphQLClient:
             )
 
         if operation_name not in PERSISTED_QUERIES:
-            raise ValueError(f"Unknown persisted query operation: '{operation_name}'")
+            if operation_name in GRAPHQL_QUERIES:
+                hash_val = "0" * 64
+            else:
+                raise ValueError(f"Unknown persisted query operation: '{operation_name}'")
+        else:
+            hash_val = PERSISTED_QUERIES[operation_name]
 
         state = session_state or self.get_session()
 
@@ -155,8 +161,7 @@ class HEBGraphQLClient:
                 except Exception as ref_err:
                     logger.debug(f"Playwright reese84 refresh note: {ref_err}")
 
-        hash_val = PERSISTED_QUERIES[operation_name]
-        payload = {
+        payload: Dict[str, Any] = {
             "operationName": operation_name,
             "variables": variables,
             "extensions": {
@@ -190,6 +195,39 @@ class HEBGraphQLClient:
                 )
                 if res.get("status") == 200:
                     data = res.get("data", {})
+                    if "errors" in data and data["errors"]:
+                        is_apq_miss = any(
+                            e.get("message") == "PersistedQueryNotFound"
+                            or (e.get("extensions") or {}).get("code") == "PERSISTED_QUERY_NOT_FOUND"
+                            for e in data["errors"]
+                            if isinstance(e, dict)
+                        )
+                        if is_apq_miss and operation_name in GRAPHQL_QUERIES and "query" not in payload:
+                            logger.info(
+                                f"CDP persisted query '{operation_name}' not found on server (APQ miss); "
+                                f"retrying with full query document per Apollo APQ spec..."
+                            )
+                            payload["query"] = GRAPHQL_QUERIES[operation_name]
+                            res = state.cdp_page.evaluate(
+                                """async ({ url, payload }) => {
+                                    const resp = await fetch(url, {
+                                        method: "POST",
+                                        headers: {
+                                            "Content-Type": "application/json",
+                                            "Accept": "application/json, text/plain, */*"
+                                        },
+                                        body: JSON.stringify(payload),
+                                        credentials: "include"
+                                    });
+                                    return {
+                                        status: resp.status,
+                                        data: await resp.json()
+                                    };
+                                }""",
+                                {"url": self.endpoint, "payload": payload},
+                            )
+                            if res.get("status") == 200:
+                                data = res.get("data", {})
                     if "errors" in data and data["errors"]:
                         raise HEBGraphQLError(f"GraphQL returned errors: {data['errors']}")
                     return data.get("data", data)
@@ -256,6 +294,46 @@ class HEBGraphQLClient:
 
             if status_code == 200:
                 data = resp_json()
+                if "errors" in data and data["errors"]:
+                    is_apq_miss = any(
+                        e.get("message") == "PersistedQueryNotFound"
+                        or (e.get("extensions") or {}).get("code") == "PERSISTED_QUERY_NOT_FOUND"
+                        for e in data["errors"]
+                        if isinstance(e, dict)
+                    )
+                    if is_apq_miss and operation_name in GRAPHQL_QUERIES and "query" not in payload:
+                        logger.info(
+                            f"H-E-B persisted query '{operation_name}' not found on server (APQ miss); "
+                            f"retrying with full query document per Apollo APQ spec..."
+                        )
+                        retry_payload = dict(payload)
+                        retry_payload["query"] = GRAPHQL_QUERIES[operation_name]
+                        try:
+                            resp = cffi_requests.post(
+                                self.endpoint,
+                                json=retry_payload,
+                                headers=headers,
+                                cookies=state.cookies,
+                                impersonate="chrome120",
+                                timeout=15,
+                            )
+                            status_code = resp.status_code
+                            resp_text = resp.text
+                            resp_json = resp.json
+                        except Exception:
+                            h_resp = httpx.post(
+                                self.endpoint,
+                                json=retry_payload,
+                                headers=headers,
+                                cookies=state.cookies,
+                                timeout=15.0,
+                            )
+                            status_code = h_resp.status_code
+                            resp_text = h_resp.text
+                            resp_json = h_resp.json
+                        if status_code == 200:
+                            data = resp_json()
+
                 if "errors" in data and data["errors"]:
                     err_text = str(data["errors"]).lower()
                     if "auth" in err_text or "unauthorized" in err_text:

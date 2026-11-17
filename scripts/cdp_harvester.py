@@ -849,7 +849,7 @@ class CDPSessionHarvester:
             "extensions": {
                 "persistedQuery": {
                     "version": 1,
-                    "sha256Hash": "b087b18299e89e34235734b280ce31a1a50b590279f0ec1dabfb001116b2b0eb",
+                    "sha256Hash": "2c83f0b9d0c1dc14b4454f73f0dd692afbff44006a96471c79eba43d8d97d7fa",
                 }
             },
         }
@@ -871,6 +871,27 @@ class CDPSessionHarvester:
                 impersonate="chrome120",
                 timeout=15,
             )
+
+            # Check for APQ miss and retry with full query document if needed
+            if hasattr(resp, "status_code") and resp.status_code == 200:
+                try:
+                    res_json = resp.json()
+                    errs = res_json.get("errors") or []
+                    if any("persistedquerynotfound" in str(e).lower() for e in errs):
+                        from scripts.heb_queries import CART_ESTIMATED_QUERY
+                        logger.info("Direct HTTP ping APQ miss on cartEstimated; retrying with full query...")
+                        payload["query"] = CART_ESTIMATED_QUERY
+                        resp = cffi_requests.post(
+                            "https://www.heb.com/graphql",
+                            json=payload,
+                            headers=headers,
+                            cookies=state.cookies,
+                            impersonate="chrome120",
+                            timeout=15,
+                        )
+                except Exception:
+                    pass
+
             new_sat = resp.cookies.get("sat")
             if not new_sat and hasattr(resp, "headers") and "set-cookie" in resp.headers:
                 import re

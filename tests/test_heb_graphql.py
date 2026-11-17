@@ -448,6 +448,47 @@ class TestReese84AndSatValidation(unittest.TestCase):
             if temp_session_file.exists():
                 temp_session_file.unlink()
 
+    @patch("curl_cffi.requests.post")
+    def test_persisted_query_not_found_apq_fallback(self, mock_post):
+        """Verify that when H-E-B returns PersistedQueryNotFound, client automatically retries with full query per Apollo APQ."""
+        client = HEBGraphQLClient()
+        session = SessionState(
+            source="test",
+            cookies={"sat": "valid-sat", "sst": "valid-sst"},
+            has_sat=True,
+            is_sat_valid=True,
+            sat_expires_at=time.time() + 1800,
+            has_valid_reese84=True,
+            is_authenticated=True,
+        )
+
+        resp_apq_miss = MagicMock()
+        resp_apq_miss.status_code = 200
+        resp_apq_miss.text = '{"errors":[{"message":"PersistedQueryNotFound","extensions":{"code":"PERSISTED_QUERY_NOT_FOUND"}}]}'
+        resp_apq_miss.json.return_value = {
+            "errors": [{"message": "PersistedQueryNotFound", "extensions": {"code": "PERSISTED_QUERY_NOT_FOUND"}}]
+        }
+        resp_apq_miss.cookies = {}
+
+        resp_success = MagicMock()
+        resp_success.status_code = 200
+        resp_success.text = '{"data": {"cartV2": {"id": "APQ_RETRY_SUCCESS"}}}'
+        resp_success.json.return_value = {"data": {"cartV2": {"id": "APQ_RETRY_SUCCESS"}}}
+        resp_success.cookies = {}
+
+        mock_post.side_effect = [resp_apq_miss, resp_success]
+
+        res = client.execute_persisted_query("cartEstimated", {"userIsLoggedIn": True}, session_state=session)
+        self.assertEqual(res.get("cartV2", {}).get("id"), "APQ_RETRY_SUCCESS")
+        self.assertEqual(mock_post.call_count, 2)
+
+        first_call_payload = mock_post.call_args_list[0][1]["json"]
+        self.assertNotIn("query", first_call_payload)
+
+        second_call_payload = mock_post.call_args_list[1][1]["json"]
+        self.assertIn("query", second_call_payload)
+        self.assertIn("cartEstimated", second_call_payload["query"])
+
     @patch("playwright.sync_api.sync_playwright")
     def test_refresh_session_with_playwright_mock(self, mock_playwright):
         mock_p_ctx = MagicMock()

@@ -139,12 +139,21 @@ def run_refresh() -> int:
 
     # Failure branch
     err_type = type(last_error).__name__ if last_error else "UnknownError"
+    if isinstance(last_error, HEBAuthenticationError):
+        action_msg = "Visit https://www.heb.com in Safari to re-authenticate."
+    elif isinstance(last_error, HEBWAFChallengeError):
+        action_msg = "Warm up session in Safari or headless Playwright to clear Imperva WAF challenge."
+    elif isinstance(last_error, HEBGraphQLError):
+        action_msg = "Inspect GraphQL schema / persisted query hashes."
+    else:
+        action_msg = "Check system logs and network connectivity."
+
     err_msg = (
         f":warning: *H-E-B Auth Refresh — Attention Required*\n"
         f"• *Time:* `{now_str}`\n"
         f"• *Error Type:* `{err_type}`\n"
         f"• *Details:* {last_error}\n"
-        f"• *Action:* Visit https://www.heb.com in Safari to re-authenticate."
+        f"• *Action:* {action_msg}"
     )
     print(f"[ERROR]\n{err_msg}")
     post_to_slack(err_msg, slack_token)
