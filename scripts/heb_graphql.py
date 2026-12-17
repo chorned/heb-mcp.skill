@@ -18,6 +18,9 @@ import os
 import re
 import sys
 import json
+import time
+import urllib.parse
+import hashlib
 import logging
 from typing import Dict, Any, List, Optional, Tuple
 from pathlib import Path
@@ -35,8 +38,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 # Persisted Query Hashes discovered from H-E-B's frontend (via texas-grocery-mcp)
 PERSISTED_QUERIES = {
     "cartEstimated": "2c83f0b9d0c1dc14b4454f73f0dd692afbff44006a96471c79eba43d8d97d7fa",
-    "cartItemV2": "132277d0ec3e3d2560b28b042a6c3fa9e4df5f6a60149c6b3a722c6f00c5bea8",
-    "CouponClip": "88b18ac22cee98372428d9a91d759ffb5e919026ee61c747f9f88d11336b846b",
+    "cartItemV2": "c0970d9fe6f7d89bacf327b85b5b91d37e96c2d6fb1754f7a31d937b38ec3ab9",
+    "CouponClip": "f92bfa6ca4e985a32e83dd0b53b2c4f26dd13f38f414fb93ce232f478ae3caa8",
     "SelectPickupFulfillment": "8fa3c683ee37ad1bab9ce22b99bd34315b2a89cfc56208d63ba9efc0c49a6323",
     "StoreSearch": "e01fa39e66c3a2c7881322bc48af6a5af97d49b1442d433f2d09d273de2db4b6",
     "typeaheadContent": "1ed956c0f10efcfc375321f33c40964bc236fff1397a4e86b7b53cb3b18ad329",
@@ -306,8 +309,15 @@ class HEBGraphQLClient:
                             f"H-E-B persisted query '{operation_name}' not found on server (APQ miss); "
                             f"retrying with full query document per Apollo APQ spec..."
                         )
+                        query_doc = GRAPHQL_QUERIES[operation_name]
                         retry_payload = dict(payload)
-                        retry_payload["query"] = GRAPHQL_QUERIES[operation_name]
+                        retry_payload["query"] = query_doc
+                        retry_payload["extensions"] = {
+                            "persistedQuery": {
+                                "version": 1,
+                                "sha256Hash": hashlib.sha256(query_doc.encode("utf-8")).hexdigest(),
+                            }
+                        }
                         try:
                             resp = cffi_requests.post(
                                 self.endpoint,
@@ -622,27 +632,149 @@ class HEBGraphQLClient:
             "raw_result": res,
         }
 
-    def product_search(self, query: str, store_id: Optional[str] = None, limit: int = 20) -> List[Dict[str, Any]]:
-        """
-        Searches H-E-B product catalog using authenticated SSR __NEXT_DATA__ extraction.
-        Extracts real product IDs, SKUs, pricing, and stock status.
-        """
-        active_store = store_id or self.store_id
-        state = self.get_session()
+    @staticmethod
+    def _is_waf_response(status_code: int, text: str) -> bool:
+        """Detects Imperva Anti-Bot WAF challenge responses (ignoring normal telemetry scripts on valid __NEXT_DATA__ pages)."""
+        if status_code in (401, 403):
+            return True
+        low = (text or "").lower()
+        has_next_data = "__next_data__" in low
+        if "pardon our interruption" in low or "request unsuccessful. incapsula" in low:
+            return True
+        if not has_next_data and ("_incapsula_resource" in low or "errorcode" in low):
+            return True
+        return False
 
-        url = f"https://www.heb.com/search?q={query.replace(' ', '+')}"
+    def check_ssr_waf_readiness(
+        self,
+        probe_url: str = "https://www.heb.com/search?q=milk",
+    ) -> Tuple[bool, str]:
+        """
+        Lightweight read-only probe checking whether current harvested cookies pass
+        Imperva Anti-Bot WAF on H-E-B HTML SSR routes (does NOT trigger Safari fallback).
+        """
+        state = self.get_session()
+        if not state or not state.cookies:
+            return False, "No cookies available"
+        headers = {
+            "User-Agent": state.user_agent,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        try:
+            from curl_cffi import requests as cffi_requests
+            resp = cffi_requests.get(
+                probe_url,
+                headers=headers,
+                cookies=state.cookies,
+                impersonate="chrome120",
+                timeout=15,
+            )
+            if self._is_waf_response(resp.status_code, resp.text):
+                return False, f"Imperva WAF challenge (HTTP {resp.status_code})"
+            if resp.status_code != 200:
+                return False, f"HTTP {resp.status_code}"
+            if "__NEXT_DATA__" not in resp.text:
+                return False, "Missing __NEXT_DATA__ in SSR response"
+            return True, "HTTP 200 (__NEXT_DATA__ present)"
+        except Exception as ex:
+            return False, f"Probe exception: {ex}"
+
+    def _fetch_ssr_html_with_safari_fallback(
+        self,
+        url: str,
+        context_label: str,
+        state: SessionState,
+    ) -> str:
+        """
+        Fetches an H-E-B SSR HTML page using `curl_cffi`.
+        If Imperva Anti-Bot WAF intercepts (`HEBWAFChallengeError`), automatically falls back to
+        the live macOS Safari browser adapter (`scripts/safari_heb.py`), re-harvests fresh Safari
+        cookies into `cache/heb_session.json`, and returns the live rendered HTML.
+        Fails loudly with HEBWAFChallengeError if Safari is unavailable or also challenged.
+        """
         headers = {
             "User-Agent": state.user_agent,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
         }
 
+        from curl_cffi import requests as cffi_requests
+        resp = cffi_requests.get(
+            url,
+            headers=headers,
+            cookies=state.cookies,
+            impersonate="chrome120",
+            timeout=15,
+        )
+
+        if not self._is_waf_response(resp.status_code, resp.text):
+            if resp.status_code != 200:
+                raise HEBGraphQLError(f"Failed to fetch {context_label} (HTTP {resp.status_code})")
+            return resp.text
+
+        waf_msg = f"Imperva Anti-Bot WAF challenge (HTTP {resp.status_code}) intercepted {context_label}."
+
+        # Do not open real Safari windows for synthetic mock/test sessions in unit tests
+        if state.source == "mock" or str(state.source or "").startswith("test"):
+            raise HEBWAFChallengeError(waf_msg)
+
+        from scripts.safari_heb import (
+            SafariHEBError,
+            fetch_page_via_safari,
+            is_safari_available,
+        )
+
+        if not is_safari_available():
+            raise HEBWAFChallengeError(waf_msg)
+
+        logger.info(f"{waf_msg} Escalating to live Safari adapter for {url}...")
+        try:
+            safari_res = fetch_page_via_safari(
+                url=url,
+                wait_for_next_data=True,
+                timeout_seconds=25.0,
+            )
+            html = safari_res.get("html") or ""
+            if not html or self._is_waf_response(200, html):
+                raise HEBWAFChallengeError(
+                    f"{waf_msg} Live Safari fallback did not return a clean __NEXT_DATA__ page."
+                )
+
+            # Re-harvest fresh Safari cookies + reese84 metadata so subsequent curl_cffi calls pass WAF
+            try:
+                time.sleep(0.5)
+                refreshed = self.harvester.record_safari_refresh(
+                    reese84_local_storage=safari_res.get("reese84_local_storage"),
+                )
+                if refreshed:
+                    self._session_state = refreshed
+            except Exception as reharvest_err:
+                logger.debug(f"Post-Safari cookie re-harvest note: {reharvest_err}")
+
+            return html
+        except HEBWAFChallengeError:
+            raise
+        except SafariHEBError as safari_err:
+            raise HEBWAFChallengeError(f"{waf_msg} Safari fallback failed: {safari_err}") from safari_err
+
+    def product_search(self, query: str, store_id: Optional[str] = None, limit: int = 20) -> List[Dict[str, Any]]:
+        """
+        Searches H-E-B product catalog using authenticated SSR __NEXT_DATA__ extraction,
+        with automatic live macOS Safari fallback on Imperva Anti-Bot WAF challenges.
+        Extracts real product IDs, SKUs, pricing, and stock status.
+        """
+        active_store = store_id or self.store_id
+        state = self.get_session()
+
+        url = f"https://www.heb.com/search?q={urllib.parse.quote_plus(query)}"
+
         # Strategy 1: CDP Page fetch if CDP is connected
         if state.cdp_page:
             try:
                 state.cdp_page.goto(url, wait_until="domcontentloaded", timeout=15000)
                 content = state.cdp_page.content()
-                if "errorCode" in content or "Pardon Our Interruption" in content or "reese84" in content.lower():
+                if self._is_waf_response(200, content) or "reese84" in content.lower():
                     raise HEBWAFChallengeError(
                         f"Imperva Anti-Bot WAF challenge encountered while searching for '{query}' at store {active_store}."
                     )
@@ -654,28 +786,20 @@ class HEBGraphQLClient:
             except Exception as ex:
                 logger.debug(f"CDP search navigation note: {ex}")
 
-        # Strategy 2: Authenticated request with harvested cookies via curl_cffi
+        # Strategy 2: Authenticated curl_cffi SSR with automatic live Safari WAF fallback
         try:
-            from curl_cffi import requests as cffi_requests
-            resp = cffi_requests.get(
-                url,
-                headers=headers,
-                cookies=state.cookies,
-                impersonate="chrome120",
-                timeout=15,
+            html = self._fetch_ssr_html_with_safari_fallback(
+                url=url,
+                context_label=f"product search for '{query}'",
+                state=state,
             )
-            if resp.status_code in (401, 403) or "errorCode" in resp.text or "Pardon Our Interruption" in resp.text:
-                raise HEBWAFChallengeError(
-                    f"Imperva Anti-Bot WAF challenge (HTTP {resp.status_code}) intercepted product search for '{query}'."
-                )
-            if resp.status_code == 200:
-                products = self._parse_next_data_html(resp.text, limit)
-                if products:
-                    return products
+            products = self._parse_next_data_html(html, limit)
+            if products:
+                return products
         except HEBWAFChallengeError:
             raise
         except Exception as e:
-            logger.debug(f"curl_cffi search note: {e}")
+            logger.debug(f"SSR search note: {e}")
 
         return []
 
@@ -884,45 +1008,52 @@ class HEBGraphQLClient:
         except Exception as ex:
             logger.warning(f"getBuyItAgainCarousel query warning: {ex}")
 
-        # Strategy 2: Authenticated SSR /my-account/your-orders/buy-it-again if more items needed
+        # Strategy 2: Authenticated SSR /my-account/your-orders/buy-it-again (paginated, with Safari WAF fallback)
         if len(items) < limit:
-            try:
-                from curl_cffi import requests as cffi_requests
-                headers = {
-                    "User-Agent": state.user_agent,
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                }
-                resp = cffi_requests.get(
-                    "https://www.heb.com/my-account/your-orders/buy-it-again",
-                    headers=headers,
-                    cookies=state.cookies,
-                    impersonate="chrome120",
-                    timeout=15,
+            max_pages = min(10, max(1, (limit + 59) // 60))
+            for page_num in range(1, max_pages + 1):
+                if len(items) >= limit:
+                    break
+                page_url = (
+                    "https://www.heb.com/my-account/your-orders/buy-it-again"
+                    if page_num == 1
+                    else f"https://www.heb.com/my-account/your-orders/buy-it-again?page={page_num}"
                 )
-                if resp.status_code in (401, 403) or "errorCode" in resp.text or "Pardon Our Interruption" in resp.text:
-                    raise HEBWAFChallengeError(
-                        f"Imperva Anti-Bot WAF challenge (HTTP {resp.status_code}) intercepted Buy It Again page."
+                try:
+                    # Use refreshed session state if page 1 triggered a Safari cookie refresh
+                    active_state = self._session_state or state
+                    html = self._fetch_ssr_html_with_safari_fallback(
+                        url=page_url,
+                        context_label="Buy It Again page",
+                        state=active_state,
                     )
-                if resp.status_code == 200:
-                    match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', resp.text, re.DOTALL)
-                    if match:
-                        data = json.loads(match.group(1))
-                        layout = data.get("props", {}).get("pageProps", {}).get("layout", {})
-                        comps = layout.get("visualComponents", [])
-                        grid = next((c for c in comps if c.get("type") == "searchGridV2"), None)
-                        if grid:
-                            for raw in grid.get("items", []):
-                                normalized = self._normalize_product_item(raw)
-                                pid = normalized.get("product_id")
-                                if pid and pid not in seen_ids:
-                                    seen_ids.add(pid)
-                                    items.append(normalized)
-                                    if len(items) >= limit:
-                                        break
-            except (HEBAuthenticationError, HEBWAFChallengeError):
-                raise
-            except Exception as ex:
-                logger.warning(f"SSR buy-it-again fallback note: {ex}")
+                    match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html, re.DOTALL)
+                    if not match:
+                        break
+                    data = json.loads(match.group(1))
+                    layout = data.get("props", {}).get("pageProps", {}).get("layout", {})
+                    comps = layout.get("visualComponents", [])
+                    grid = next((c for c in comps if c.get("type") == "searchGridV2"), None)
+                    grid_items = (grid.get("items") or []) if grid else []
+                    if not grid_items:
+                        break
+                    added_this_page = 0
+                    for raw in grid_items:
+                        normalized = self._normalize_product_item(raw)
+                        pid = normalized.get("product_id")
+                        if pid and pid not in seen_ids:
+                            seen_ids.add(pid)
+                            items.append(normalized)
+                            added_this_page += 1
+                            if len(items) >= limit:
+                                break
+                    if added_this_page == 0 or len(grid_items) < 60:
+                        break
+                except (HEBAuthenticationError, HEBWAFChallengeError):
+                    raise
+                except Exception as ex:
+                    logger.warning(f"SSR buy-it-again fallback note (page {page_num}): {ex}")
+                    break
 
         return items[:limit]
 
@@ -959,28 +1090,15 @@ class HEBGraphQLClient:
             )
 
         url = f"https://www.heb.com/my-account/your-orders?page={page}"
-        headers = {
-            "User-Agent": state.user_agent,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        }
 
         try:
-            from curl_cffi import requests as cffi_requests
-            resp = cffi_requests.get(
-                url,
-                headers=headers,
-                cookies=state.cookies,
-                impersonate="chrome120",
-                timeout=15,
+            html = self._fetch_ssr_html_with_safari_fallback(
+                url=url,
+                context_label="past orders",
+                state=state,
             )
-            if resp.status_code in (401, 403) or "errorCode" in resp.text or "Pardon Our Interruption" in resp.text:
-                raise HEBWAFChallengeError(
-                    f"Imperva Anti-Bot WAF challenge (HTTP {resp.status_code}) intercepted past orders."
-                )
-            if resp.status_code != 200:
-                raise HEBGraphQLError(f"Failed to fetch past orders (HTTP {resp.status_code})")
 
-            match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', resp.text, re.DOTALL)
+            match = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html, re.DOTALL)
             if not match:
                 raise HEBGraphQLError("Unable to extract __NEXT_DATA__ from past orders page.")
 

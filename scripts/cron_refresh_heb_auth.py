@@ -21,7 +21,12 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from scripts.cdp_harvester import check_sat_token
 from scripts.heb_client import HEBClient
-from scripts.heb_graphql import HEBAuthenticationError, HEBWAFChallengeError, HEBClientError
+from scripts.heb_graphql import (
+    HEBAuthenticationError,
+    HEBWAFChallengeError,
+    HEBClientError,
+    HEBGraphQLError,
+)
 
 # Slack target (optional notification channel; defaults to #hermes-log if unset)
 SLACK_CHANNEL = os.environ.get("SLACK_CHANNEL", "C0B2Y77KFCG")
@@ -104,6 +109,28 @@ def run_refresh() -> int:
             last_error = ref_err
             print(f"[{now_str}] Secondary cart_get after refresh failed: {ref_err}")
 
+    # Step 2.5: Verify HTML SSR / Imperva WAF readiness (not just GraphQL cartEstimated!)
+    ssr_ready = False
+    ssr_detail = "Not checked"
+    safari_refreshed = False
+
+    if cart and cart.get("status") == "SUCCESS":
+        ssr_ready, ssr_detail = client.graphql_client.check_ssr_waf_readiness()
+        if not ssr_ready:
+            print(f"[{now_str}] SSR/WAF readiness check failed ({ssr_detail}); refreshing reese84 via Safari...")
+            try:
+                refreshed_state = client.harvester.refresh_session_with_safari(
+                    target_url="https://www.heb.com/search?q=milk",
+                    timeout_seconds=25.0,
+                )
+                if refreshed_state:
+                    client.graphql_client._session_state = refreshed_state
+                    safari_refreshed = True
+                    ssr_ready, ssr_detail = client.graphql_client.check_ssr_waf_readiness()
+            except Exception as safari_err:
+                ssr_detail = f"Safari refresh failed: {safari_err}"
+                print(f"[{now_str}] {ssr_detail}")
+
     # Step 3: Handle outcome
     session = client.graphql_client.get_session()
     sat_valid = session.is_sat_valid
@@ -124,10 +151,17 @@ def run_refresh() -> int:
         subtotal = cart.get("subtotal", 0.0)
 
         duration = time.time() - start_time
+        ssr_label = (
+            "Ready (Refreshed via Safari)" if (ssr_ready and safari_refreshed)
+            else ("Ready" if ssr_ready else f"WAF Challenged ({ssr_detail})")
+        )
+        status_icon = ":white_check_mark:" if ssr_ready else ":warning:"
+        header_label = "Succeeded" if ssr_ready else "Partial (GraphQL OK, SSR WAF Attention Needed)"
         success_msg = (
-            f":white_check_mark: *H-E-B Auth Refresh — Succeeded*\n"
-            f"• *Status:* Live & Validated via GraphQL (`cartEstimated`)\n"
-            f"• *Source:* `{session.source}` | *reese84:* `{'Valid' if session.has_valid_reese84 else 'Present'}`\n"
+            f"{status_icon} *H-E-B Auth Refresh — {header_label}*\n"
+            f"• *GraphQL (`cartEstimated`):* Live & Validated\n"
+            f"• *SSR / Imperva WAF:* `{ssr_label}`\n"
+            f"• *Source:* `{session.source}` | *reese84:* `{'Valid' if session.has_valid_reese84 else 'Stale/Unverified'}`\n"
             f"• *SAT Expiry:* `{sat_exp_str}`\n"
             f"• *Fulfillment Mode:* {mode} (`{address}`)\n"
             f"• *Cart State:* {item_count} items (${subtotal:.2f})\n"
@@ -135,7 +169,7 @@ def run_refresh() -> int:
         )
         print(f"[SUCCESS]\n{success_msg}")
         post_to_slack(success_msg, slack_token)
-        return 0
+        return 0 if ssr_ready else 1
 
     # Failure branch
     err_type = type(last_error).__name__ if last_error else "UnknownError"

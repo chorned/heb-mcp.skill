@@ -67,7 +67,7 @@ Or if you prefer adding it yourself on macOS/Linux via `crontab -e`:
   * **Switch Preferred Store:** Set your home store during onboarding or switch to a different H-E-B location anytime.
   * **Apply Coupons:** Search and clip digital H-E-B coupons directly to your account.
   * **Smart Pantry Suggestions:** Intelligently identifies items likely already in your pantry (spices, oils, condiments) and suggests skipping them so you don't buy duplicates.
-* **Preferred Brand & Recipe Caching:** Learns your favorite brands and package sizes from your past H-E-B orders and caches them locally alongside parsed recipes. Your preferred brands are always selected first, and temporary out-of-stock substitutions never overwrite your saved favorites unless you ask to make a swap permanent.
+* **Preferred Brand, Household Staples & Recipe Caching:** Learns your favorite brands and package sizes from your past H-E-B orders—including both food items and recurring household staples (toilet paper, paper towels, trash bags, foil/wrap, dish soap, laundry detergent, disinfecting wipes)—and caches them locally alongside parsed recipes. Your preferred brands are always selected first, and temporary out-of-stock substitutions never overwrite your saved favorites unless you ask to make a swap permanent.
 
 ---
 
@@ -89,7 +89,7 @@ On top of that foundation, **heb-mcp.skill** adds:
 * **Preferred Brand & Past-Order Sync Engine:** Syncs your past H-E-B orders and *Buy It Again* history with time-decay ranking, manual brand pins, and automatic package-size math so your go-to products are always picked first.
 * **5-Tier Out-of-Stock Substitution Cascade:** Automatically walks your preferred brand hierarchy (`H-E-B` → `H-E-B Organics` → `Central Market` → `Mi Tienda` → `Hill Country Fare` → `National Brand`) and organic/conventional swaps when items are out of stock, without overwriting your saved preferences.
 * **Household Portion Scaling, Kid Prep Split & Smart Pantry Audit:** Scales recipe yields to match your family size, separates spicy prep steps for kids, and filters out staples already in your pantry.
-* **Zero-Click Browser Session Harvesting & Auto-Refresh:** Reads active sessions directly from Safari and Chrome with automatic on-demand `sat` token renewal via `sst`.
+* **Zero-Click Browser Session Harvesting, Safari WAF Bypass & Auto-Refresh:** Reads active sessions directly from Safari and Chrome with automatic on-demand `sat` renewal via `sst`. On macOS, when H-E-B's Imperva Anti-Bot WAF challenges HTML SSR catalog search or past-order endpoints, `scripts/safari_heb.py` transparently opens a temporary Safari tab (preserving existing tabs), clears Imperva, extracts `__NEXT_DATA__` and fresh `reese84` metadata, and re-harvests cookies into `cache/heb_session.json`. `scripts/cron_refresh_heb_auth.py` validates both GraphQL (`cartEstimated`) and SSR WAF readiness (`reese84`) on schedule.
 
 ---
 

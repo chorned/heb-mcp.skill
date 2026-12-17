@@ -242,26 +242,55 @@ class HouseholdScaler:
 # 4. Culinary Normalization, Non-Food Filtering & Weight Decay Engine
 # ==============================================================================
 
+# Categories excluded from preferred SKUs (non-grocery specialty/personal/pet/hardware)
 NON_FOOD_CATEGORIES = {
-    "household", "cleaning", "paper goods", "pet", "baby", "health & beauty",
-    "beauty", "pharmacy", "personal care", "laundry", "office", "patio & garden",
-    "home & outdoor", "electronics", "automotive", "hardware"
+    "pet", "baby", "health & beauty",
+    "beauty", "pharmacy", "personal care", "office", "patio & garden",
+    "home & outdoor", "electronics", "automotive", "hardware",
 }
 
+# Recurring household/kitchen/paper/cleaning staples retained alongside food items
+HOUSEHOLD_STAPLE_CATEGORIES = {
+    "everyday essentials", "paper goods", "paper & plastics",
+    "household", "cleaning", "laundry",
+}
+
+HOUSEHOLD_STAPLE_KEYWORDS = [
+    r"\bpaper towels?\b", r"\btoilet paper\b", r"\bbath(?:room)? tissue\b",
+    r"\bfacial tissue\b", r"\bnapkins?\b",
+    r"\btrash bags?\b", r"\bgarbage bags?\b",
+    r"\b(?:aluminum\s+)?foil\b", r"\bparchment paper\b", r"\bplastic wrap\b",
+    r"\bziploc\b", r"\b(?:storage|freezer|sandwich)\s+bags?\b",
+    r"\blaundry detergent\b", r"\bfabric softener\b",
+    r"\bdish(?:washing|washer)?\s+(?:liquid|soap|pods|packs|detergent)\b",
+    r"\bdisinfecting wipes\b", r"\bbleach\b", r"\bsponges?\b", r"\bhand soap\b",
+]
+
 NON_FOOD_KEYWORDS = [
-    r"\bpaper towels?\b", r"\btoilet paper\b", r"\bbath tissue\b",
-    r"\btrash bags?\b", r"\bgarbage bags?\b", r"\blaundry detergent\b",
-    r"\bdish(?:washing)? (?:liquid|soap|pods|detergent)\b", r"\bhand soap\b",
     r"\bbody wash\b", r"\bshampoo\b", r"\bconditioner\b", r"\btoothpaste\b",
     r"\btoothbrushes?\b", r"\bdeodorant\b", r"\bcat food\b", r"\bdog food\b",
-    r"\bpet food\b", r"\bcat litter\b", r"\bdisinfecting wipes\b",
-    r"\bbleach\b", r"\bsponges?\b", r"\bfabric softener\b", r"\bfacial tissue\b",
-    r"\bnapkins?\b", r"\bdiapers?\b", r"\bbaby wipes\b", r"\bbatteries?\b",
-    r"\blawn\b", r"\bfoil\b", r"\bparchment paper\b", r"\bplastic wrap\b",
-    r"\bziploc\b", r"\bstorage bags?\b", r"\bfreezer bags?\b",
+    r"\bpet food\b", r"\bcat litter\b",
+    r"\bdiapers?\b", r"\bbaby wipes\b", r"\bbatteries?\b", r"\blawn\b",
 ]
 
 CULINARY_RULES = [
+    # Recurring Household Staples (paper goods, kitchen wraps, cleaning/laundry)
+    (r"\bpaper\s+towels?\b", "paper towels", ["paper towels", "paper towel"]),
+    (r"\b(?:toilet\s+paper|bath(?:room)?\s+tissue)\b", "toilet paper", ["toilet paper", "bath tissue", "bathroom tissue"]),
+    (r"\bfacial\s+tissue\b", "facial tissue", ["facial tissue", "tissues", "kleenex"]),
+    (r"\bnapkins?\b", "napkins", ["napkins", "paper napkins"]),
+    (r"\b(?:trash|garbage)\s+bags?\b", "trash bags", ["trash bags", "garbage bags", "kitchen trash bags"]),
+    (r"\b(?:aluminum\s+)?foil\b", "aluminum foil", ["aluminum foil", "foil"]),
+    (r"\bparchment\s+paper\b", "parchment paper", ["parchment paper"]),
+    (r"\bplastic\s+wrap\b", "plastic wrap", ["plastic wrap"]),
+    (r"\b(?:ziploc|(?:storage|freezer|sandwich)\s+bags?)\b", "storage bags", ["storage bags", "freezer bags", "ziploc bags"]),
+    (r"\blaundry\s+detergent\b", "laundry detergent", ["laundry detergent", "detergent"]),
+    (r"\bdish(?:washing|washer)?\s+(?:liquid|soap|pods|packs|detergent)\b", "dish soap", ["dish soap", "dishwashing liquid", "dishwasher pods"]),
+    (r"\bdisinfecting\s+wipes\b", "disinfecting wipes", ["disinfecting wipes", "cleaning wipes"]),
+    (r"\bhand\s+soap\b", "hand soap", ["hand soap"]),
+    # Frozen Pizza
+    (r"\b(?:uncured\s+)?pepperoni.*pizza\b|\bpizza.*pepperoni\b", "pepperoni pizza", ["pepperoni pizza", "frozen pepperoni pizza", "frozen pizza", "pizza"]),
+    (r"\bcheese.*frozen\s+pizza\b", "cheese pizza", ["cheese pizza", "frozen cheese pizza", "frozen pizza"]),
     # Compound bakery & dairy first
     (r"\b(?:mini\s+)?(?:butter\s+)?croissants?\b", "croissants", ["croissants", "mini butter croissants", "butter croissants"]),
     (r"\bgreek\s+yogurt\s+sandwiches?\b", "greek yogurt sandwiches", ["greek yogurt sandwiches", "ice cream sandwiches"]),
@@ -349,14 +378,11 @@ SIZE_SUFFIXES = [
 ]
 
 
-def is_food_item(item: Dict[str, Any]) -> bool:
-    """Returns True if item is edible food/beverage; False if household/non-food."""
-    cat = (item.get("category") or "").lower()
-    dept = (item.get("department") or "").lower()
-    for nfc in NON_FOOD_CATEGORIES:
-        if nfc in cat or nfc in dept:
-            return False
-
+def is_household_staple(item: Dict[str, Any]) -> bool:
+    """
+    Returns True if the item is a recurring household/kitchen/paper/cleaning staple
+    (e.g., toilet paper, paper towels, trash bags, foil/wrap, detergent, dish soap).
+    """
     name = (
         item.get("display_name")
         or item.get("fullDisplayName")
@@ -368,7 +394,55 @@ def is_food_item(item: Dict[str, Any]) -> bool:
         if re.search(pat, name):
             return False
 
+    for pat in HOUSEHOLD_STAPLE_KEYWORDS:
+        if re.search(pat, name):
+            return True
+
+    cat = (item.get("category") or "").lower()
+    dept = (item.get("department") or "").lower()
+    for nfc in NON_FOOD_CATEGORIES:
+        if nfc in cat or nfc in dept:
+            return False
+    for hsc in HOUSEHOLD_STAPLE_CATEGORIES:
+        if hsc in cat or hsc in dept:
+            return True
+    return False
+
+
+def is_food_item(item: Dict[str, Any], include_household_staples: bool = True) -> bool:
+    """
+    Returns True if item is an eligible grocery staple: edible food/beverage, OR
+    (when include_household_staples=True) a recurring household/paper/cleaning staple
+    such as toilet paper, paper towels, trash bags, foil/wrap, or detergent.
+    Rejects non-grocery specialty items (pet food, personal care/beauty, baby diapers,
+    electronics, hardware, automotive).
+    """
+    name = (
+        item.get("display_name")
+        or item.get("fullDisplayName")
+        or item.get("name")
+        or ""
+    ).lower()
+
+    for pat in NON_FOOD_KEYWORDS:
+        if re.search(pat, name):
+            return False
+
+    if is_household_staple(item):
+        return bool(include_household_staples)
+
+    cat = (item.get("category") or "").lower()
+    dept = (item.get("department") or "").lower()
+    for nfc in NON_FOOD_CATEGORIES:
+        if nfc in cat or nfc in dept:
+            return False
+
     return True
+
+
+def is_preferred_sku_eligible(item: Dict[str, Any]) -> bool:
+    """Returns True if an item should be retained in cache/preferred_skus.json (food + household staples)."""
+    return is_food_item(item, include_household_staples=True)
 
 
 def extract_culinary_info(name: str) -> Tuple[str, List[str]]:
@@ -657,11 +731,13 @@ class CacheManager:
         self,
         force: bool = False,
         store_id: str = "639",
-        limit: int = 50,
+        limit: int = 400,
         client: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Syncs preferred SKUs from H-E-B past orders and buy-it-again endpoints.
+        Retains food items and recurring household staples (toilet paper, paper towels,
+        trash bags, foil/wrap, cleaning/laundry).
         Ranks competing products by recency + count using exponential time decay.
         Preserves manual overrides unless force=True.
         Fails loudly if unauthenticated or blocked by WAF.
@@ -670,16 +746,25 @@ class CacheManager:
             from scripts.heb_graphql import HEBGraphQLClient
             client = HEBGraphQLClient(store_id=store_id)
 
+        from scripts.heb_graphql import HEBAuthenticationError, HEBWAFChallengeError
+
         # 1. Fetch raw items from Buy It Again and Past Orders
         buy_it_again = client.fetch_buy_it_again_items(store_id=store_id, limit=limit)
-        past_orders = client.fetch_past_order_items(limit=limit)
+        try:
+            past_orders = client.fetch_past_order_items(limit=limit)
+        except (HEBAuthenticationError, HEBWAFChallengeError):
+            raise
+        except Exception:
+            if not buy_it_again:
+                raise
+            past_orders = []
 
         all_raw_items = (buy_it_again or []) + (past_orders or [])
 
-        # 2. Filter non-food and aggregate by product_id
+        # 2. Filter non-grocery items (retaining food + recurring household staples) and aggregate by product_id
         product_aggregates: Dict[str, Dict[str, Any]] = {}
         for item in all_raw_items:
-            if not is_food_item(item):
+            if not is_preferred_sku_eligible(item):
                 continue
 
             pid = str(item.get("product_id") or "").strip()
@@ -829,7 +914,7 @@ def update_preferred_skus(
     cache_dir: str = "cache",
     force: bool = False,
     store_id: str = "639",
-    limit: int = 50,
+    limit: int = 400,
     client: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Syncs preferred SKUs from H-E-B past orders and buy-it-again."""
@@ -898,7 +983,7 @@ def main():
     )
     update_skus_parser.add_argument("--force", action="store_true", help="Force overwrite manual overrides")
     update_skus_parser.add_argument("--store-id", default="639", help="H-E-B store ID (default 639)")
-    update_skus_parser.add_argument("--limit", type=int, default=50, help="Max items to fetch from order history")
+    update_skus_parser.add_argument("--limit", type=int, default=400, help="Max items to fetch from order history")
 
     # pin-preferred-sku command
     pin_parser = subparsers.add_parser("pin-preferred-sku", help="Pin a preferred SKU manual override")

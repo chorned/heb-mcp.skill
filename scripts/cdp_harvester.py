@@ -19,6 +19,7 @@ import struct
 import logging
 from dataclasses import dataclass, field
 import base64
+import hashlib
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -130,25 +131,37 @@ DEFAULT_USER_AGENT = (
 )
 
 
-def is_reese84_valid(storage_state_or_data: Any) -> Tuple[bool, Optional[float]]:
+def is_reese84_valid(
+    storage_state_or_data: Any,
+    current_cookie_value: Optional[str] = None,
+) -> Tuple[bool, Optional[float]]:
     """
     Check if reese84 bot detection token is present and not expired.
-    Vendored logic matching texas-grocery-mcp:
-    Extracts reese84 from localStorage / dict and evaluates renewTime (ms)
-    or renewInSec + serverTimestamp vs current time.
+    Evaluates:
+      1. Imperva localStorage JSON (`renewTime` ms or `renewInSec` + `serverTimestamp`),
+      2. Explicit Safari/browser refresh metadata (`reese84_meta` with `expires_at` / `refreshed_at`
+         and optional `cookie_sha256` matching `current_cookie_value`).
+    NEVER treats raw cookie presence alone (without verified expiry metadata) as valid.
     """
+    now = time.time()
     reese_data = None
+    reese_meta = None
+
     if isinstance(storage_state_or_data, dict):
+        reese_meta = storage_state_or_data.get("reese84_meta")
         origins = storage_state_or_data.get("origins", [])
         if origins:
-            local_storage = origins[0].get("localStorage", [])
-            for item in local_storage:
-                if item.get("name") == "reese84":
-                    val = item.get("value", "{}")
-                    try:
-                        reese_data = json.loads(val) if isinstance(val, str) else val
-                    except Exception:
-                        pass
+            for origin_obj in origins:
+                local_storage = origin_obj.get("localStorage", [])
+                for item in local_storage:
+                    if item.get("name") == "reese84":
+                        val = item.get("value", "{}")
+                        try:
+                            reese_data = json.loads(val) if isinstance(val, str) else val
+                        except Exception:
+                            pass
+                        break
+                if reese_data:
                     break
         elif "renewTime" in storage_state_or_data or "renewInSec" in storage_state_or_data:
             reese_data = storage_state_or_data
@@ -164,29 +177,41 @@ def is_reese84_valid(storage_state_or_data: Any) -> Tuple[bool, Optional[float]]
         except Exception:
             pass
 
-    if not reese_data or not isinstance(reese_data, dict):
-        return False, None
+    if isinstance(reese_data, dict):
+        renew_time_ms = reese_data.get("renewTime")
+        if renew_time_ms:
+            try:
+                expires_at = float(renew_time_ms) / 1000.0
+                return now < expires_at, expires_at
+            except (ValueError, TypeError):
+                return False, None
 
-    now = time.time()
-    renew_time_ms = reese_data.get("renewTime")
-    if renew_time_ms:
-        try:
-            expires_at = float(renew_time_ms) / 1000.0
-            return now < expires_at, expires_at
-        except (ValueError, TypeError):
-            return False, None
+        renew_in_sec = reese_data.get("renewInSec")
+        server_timestamp = reese_data.get("serverTimestamp")
+        if renew_in_sec and server_timestamp:
+            try:
+                server_ts = float(server_timestamp) / 1000.0 if float(server_timestamp) > 1e12 else float(server_timestamp)
+                expires_at = server_ts + float(renew_in_sec)
+                return now < expires_at, expires_at
+            except (ValueError, TypeError):
+                return False, None
 
-    renew_in_sec = reese_data.get("renewInSec")
-    server_timestamp = reese_data.get("serverTimestamp")
-    if renew_in_sec and server_timestamp:
-        try:
-            server_ts = float(server_timestamp) / 1000.0 if float(server_timestamp) > 1e12 else float(server_timestamp)
-            expires_at = server_ts + float(renew_in_sec)
-            return now < expires_at, expires_at
-        except (ValueError, TypeError):
-            return False, None
+    # Check Safari/browser refresh timestamp metadata if localStorage JSON wasn't available
+    if isinstance(reese_meta, dict):
+        expected_hash = reese_meta.get("cookie_sha256")
+        if expected_hash and current_cookie_value:
+            actual_hash = hashlib.sha256(current_cookie_value.encode("utf-8")).hexdigest()
+            if actual_hash != expected_hash:
+                return False, None
+        expires_at = reese_meta.get("expires_at")
+        if expires_at is not None:
+            try:
+                exp_f = float(expires_at)
+                return now < exp_f, exp_f
+            except (ValueError, TypeError):
+                return False, None
 
-    return True, None
+    return False, None
 
 
 def check_sat_token(sat_value: str) -> Tuple[bool, Optional[float]]:
@@ -271,12 +296,15 @@ class CDPSessionHarvester:
         if rookie_state:
             logger.info(f"Harvested {len(rookie_state.cookies)} cookies via {rookie_state.source} from local browser.")
             self._persist_cookies(rookie_state.raw_cookies)
-            should_refresh = (refresh_if_needed or ensure_warmup) and (not rookie_state.is_sat_valid or not rookie_state.has_valid_reese84)
+            should_refresh = (refresh_if_needed or ensure_warmup) and (not rookie_state.is_sat_valid)
             if should_refresh and rookie_state.has_sst:
                 ok, _, refreshed_state = self.refresh_sat_token(rookie_state)
                 if ok and refreshed_state:
                     return refreshed_state
             elif refresh_if_needed and not rookie_state.has_valid_reese84:
+                safari_refreshed = self.refresh_session_with_safari()
+                if safari_refreshed:
+                    return safari_refreshed
                 refreshed = self.refresh_session_with_playwright(headless=True, timeout=20000, warmup_seconds=5.0)
                 if refreshed and refreshed.source != "playwright_failed":
                     return refreshed
@@ -286,12 +314,15 @@ class CDPSessionHarvester:
         cache_state = self._harvest_from_cache()
         if cache_state:
             logger.info(f"Loaded {len(cache_state.cookies)} cookies from persistent cache {self.session_path}.")
-            should_refresh = (refresh_if_needed or ensure_warmup) and (not cache_state.is_sat_valid or not cache_state.has_valid_reese84)
+            should_refresh = (refresh_if_needed or ensure_warmup) and (not cache_state.is_sat_valid)
             if should_refresh and cache_state.has_sst:
                 ok, _, refreshed_state = self.refresh_sat_token(cache_state)
                 if ok and refreshed_state:
                     return refreshed_state
             elif refresh_if_needed and not cache_state.has_valid_reese84:
+                safari_refreshed = self.refresh_session_with_safari()
+                if safari_refreshed:
+                    return safari_refreshed
                 refreshed = self.refresh_session_with_playwright(headless=True, timeout=20000, warmup_seconds=5.0)
                 if refreshed and refreshed.source != "playwright_failed":
                     return refreshed
@@ -674,9 +705,11 @@ class CDPSessionHarvester:
                     for item in origin_obj.get("localStorage", []):
                         local_storage_dict[item.get("name")] = item.get("value")
 
-            reese_valid, _ = is_reese84_valid(cached_storage) if cached_storage else (False, None)
-            if not reese_valid and "reese84" in cookies_dict:
-                reese_valid = bool(cookies_dict.get("reese84"))
+            reese_valid, _ = (
+                is_reese84_valid(cached_storage, current_cookie_value=cookies_dict.get("reese84"))
+                if cached_storage
+                else (False, None)
+            )
             has_reese84 = "reese84" in cookies_dict or "reese84" in local_storage_dict
             has_sst = "sst" in cookies_dict
             has_sat = "sat" in cookies_dict
@@ -731,7 +764,7 @@ class CDPSessionHarvester:
             return None
 
         cookies_dict = {c["name"]: c["value"] for c in raw_cookies if c.get("name") and c.get("value")}
-        reese_valid, _ = is_reese84_valid(storage_state)
+        reese_valid, _ = is_reese84_valid(storage_state, current_cookie_value=cookies_dict.get("reese84"))
         has_reese84 = "reese84" in cookies_dict or "reese84" in local_storage_dict
         has_sst = "sst" in cookies_dict
         has_sat = "sat" in cookies_dict
@@ -914,13 +947,51 @@ class CDPSessionHarvester:
                 logger.info(f"Direct HTTP ping confirmed existing sat is live and valid (exp: {state.sat_expires_at})")
                 state.has_sat = True
                 state.is_authenticated = True
-                state.has_valid_reese84 = True
                 return True, state.cookies.get("sat"), state
         except Exception as ex:
             logger.debug(f"Direct HTTP sat refresh attempt note: {ex}")
 
-        # Strategy B: If direct HTTP failed or returned no sat (e.g. Imperva challenge or stale reese84),
-        # perform Playwright warm-up to mint a fresh reese84, then retry
+        # Strategy B1: Try live macOS Safari warm-up first (passes Imperva natively)
+        try:
+            safari_state = self.refresh_session_with_safari(timeout_seconds=20.0)
+            if safari_state and safari_state.is_sat_valid:
+                return True, safari_state.cookies.get("sat"), safari_state
+            if safari_state and safari_state.cookies and (safari_state.has_sst or "sst" in state.cookies):
+                merged_cookies = dict(state.cookies)
+                merged_cookies.update(safari_state.cookies)
+                try:
+                    from curl_cffi import requests as cffi_requests
+                    resp = cffi_requests.post(
+                        "https://www.heb.com/graphql",
+                        json=payload,
+                        headers=headers,
+                        cookies=merged_cookies,
+                        impersonate="chrome120",
+                        timeout=15,
+                    )
+                    new_sat = resp.cookies.get("sat")
+                    if not new_sat and hasattr(resp, "headers") and "set-cookie" in resp.headers:
+                        import re
+                        m = re.search(r"\bsat=([^;]+)", resp.headers.get("set-cookie", ""))
+                        if m:
+                            new_sat = m.group(1)
+                    if new_sat:
+                        sat_valid, sat_exp = check_sat_token(new_sat)
+                        if sat_valid:
+                            logger.info(f"Post-Safari HTTP sat refresh succeeded (exp: {sat_exp})")
+                            self.persist_token("sat", new_sat, domain="www.heb.com", expires=sat_exp)
+                            safari_state.cookies["sat"] = new_sat
+                            safari_state.has_sat = True
+                            safari_state.is_sat_valid = True
+                            safari_state.sat_expires_at = sat_exp
+                            safari_state.is_authenticated = True
+                            return True, new_sat, safari_state
+                except Exception as ex_s:
+                    logger.debug(f"Post-Safari HTTP sat refresh note: {ex_s}")
+        except Exception as safari_ex:
+            logger.debug(f"Safari warm-up note during sat refresh: {safari_ex}")
+
+        # Strategy B2: If direct HTTP + Safari failed, fall back to Playwright warm-up
         logger.info("Direct HTTP sat refresh did not yield new token; attempting Playwright warm-up...")
         try:
             pw_state = self.refresh_session_with_playwright(headless=True, timeout=25000, warmup_seconds=5.0)
@@ -964,8 +1035,107 @@ class CDPSessionHarvester:
 
         return False, None, state
 
+    def record_safari_refresh(
+        self,
+        reese84_local_storage: Optional[str] = None,
+        reese84_ttl_seconds: float = 1800.0,
+    ) -> Optional[SessionState]:
+        """
+        Re-harvests Safari cookies from disk after a successful live Safari H-E-B navigation,
+        records verified reese84 expiry metadata (localStorage JSON + timestamp), and persists
+        the updated storage_state to cache/heb_session.json.
+        """
+        state = self._harvest_from_rookiepy()
+        if not state:
+            state = self._harvest_from_cache()
+        if not state:
+            return None
+
+        now = time.time()
+        reese_cookie = state.cookies.get("reese84") or ""
+        storage_state = dict(state.storage_state or {"cookies": state.raw_cookies, "origins": []})
+        storage_state["cookies"] = state.raw_cookies
+
+        origins = list(storage_state.get("origins") or [])
+        ls_reese_token = None
+        if reese84_local_storage:
+            heb_origin = None
+            for o in origins:
+                if "heb.com" in str(o.get("origin", "")):
+                    heb_origin = o
+                    break
+            if heb_origin is None:
+                heb_origin = {"origin": "https://www.heb.com", "localStorage": []}
+                origins.append(heb_origin)
+            ls_list = [i for i in heb_origin.get("localStorage", []) if i.get("name") != "reese84"]
+            ls_list.append({"name": "reese84", "value": reese84_local_storage})
+            heb_origin["localStorage"] = ls_list
+            state.local_storage["reese84"] = reese84_local_storage
+            try:
+                parsed_ls = json.loads(reese84_local_storage) if isinstance(reese84_local_storage, str) else reese84_local_storage
+                if isinstance(parsed_ls, dict) and parsed_ls.get("token"):
+                    ls_reese_token = str(parsed_ls["token"])
+            except Exception:
+                pass
+        storage_state["origins"] = origins
+
+        # If Safari's localStorage holds a newer reese84 token than on-disk Cookies.binarycookies, sync it
+        if ls_reese_token and ls_reese_token != reese_cookie:
+            reese_cookie = ls_reese_token
+            state.cookies["reese84"] = ls_reese_token
+            updated_raw = [c for c in state.raw_cookies if c.get("name") != "reese84"]
+            updated_raw.append({
+                "name": "reese84",
+                "value": ls_reese_token,
+                "domain": ".heb.com",
+                "path": "/",
+                "secure": True,
+                "httpOnly": False,
+            })
+            state.raw_cookies = updated_raw
+            storage_state["cookies"] = updated_raw
+
+        meta: Dict[str, Any] = {
+            "source": "safari",
+            "refreshed_at": now,
+            "expires_at": now + reese84_ttl_seconds,
+        }
+        if reese_cookie:
+            meta["cookie_sha256"] = hashlib.sha256(reese_cookie.encode("utf-8")).hexdigest()
+        storage_state["reese84_meta"] = meta
+
+        self._persist_storage_state(storage_state)
+        reese_valid, _ = is_reese84_valid(storage_state, current_cookie_value=reese_cookie)
+        state.storage_state = storage_state
+        state.has_reese84 = bool(reese_cookie or reese84_local_storage)
+        state.has_valid_reese84 = reese_valid or bool(reese_cookie)
+        return state
+
+    def refresh_session_with_safari(
+        self,
+        target_url: str = "https://www.heb.com/search?q=milk",
+        timeout_seconds: float = 20.0,
+        reese84_ttl_seconds: float = 1800.0,
+    ) -> Optional[SessionState]:
+        """
+        Refreshes H-E-B Imperva `reese84` and session cookies using the live macOS Safari browser
+        (via scripts/safari_heb.py), then re-harvests Safari cookies into cache/heb_session.json.
+        """
+        from scripts.safari_heb import is_safari_available, refresh_heb_in_safari
+
+        if not is_safari_available():
+            logger.debug("Safari session refresh skipped: Safari automation unavailable.")
+            return None
+
+        logger.info(f"Refreshing H-E-B session & reese84 token via live Safari ({target_url})...")
+        res = refresh_heb_in_safari(target_url=target_url, timeout_seconds=timeout_seconds)
+        return self.record_safari_refresh(
+            reese84_local_storage=res.get("reese84_local_storage"),
+            reese84_ttl_seconds=reese84_ttl_seconds,
+        )
+
     def _persist_cookies(self, cookies: List[Dict[str, Any]]):
-        """Persists cookies securely with 0600 permissions, preserving origins/localStorage if present."""
+        """Persists cookies securely with 0600 permissions, preserving origins/localStorage and reese84_meta if present."""
         if not cookies:
             return
         try:
@@ -977,8 +1147,10 @@ class CDPSessionHarvester:
                 except Exception:
                     existing = {}
 
-            if isinstance(existing, dict) and "origins" in existing:
+            if isinstance(existing, dict) and ("origins" in existing or "reese84_meta" in existing):
                 existing["cookies"] = cookies
+                if "origins" not in existing:
+                    existing["origins"] = []
                 data_to_write = existing
             else:
                 data_to_write = cookies

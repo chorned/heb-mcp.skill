@@ -235,7 +235,7 @@ class HEBClient:
         active_store = store_id or self.store_id
         logger.info(f"Searching H-E-B catalog for '{query}' at store {active_store}")
 
-        # 1. Try authenticated GraphQL SSR extraction first (fast, direct, no heavy UI clicks)
+        # 1. Try authenticated GraphQL SSR extraction first (includes automatic live macOS Safari WAF fallback)
         use_playwright = os.environ.get("USE_PLAYWRIGHT_SEARCH", "false").lower() == "true"
         try:
             ssr_results = self.graphql_client.product_search(query, store_id=active_store)
@@ -245,8 +245,8 @@ class HEBClient:
             if not use_playwright:
                 raise
             logger.info(
-                f"Direct GraphQL request encountered challenge ({challenge_err}); "
-                "escalating to browser automation."
+                f"Direct GraphQL/Safari search encountered challenge ({challenge_err}); "
+                "escalating to Playwright browser automation."
             )
         except Exception as gql_err:
             logger.debug(f"GraphQL SSR search returned error/empty: {gql_err}")
@@ -254,7 +254,7 @@ class HEBClient:
         # 2. Check if Playwright fallback is enabled
         if not use_playwright:
             raise HEBClientError(
-                f"USE_PLAYWRIGHT_SEARCH is disabled and GraphQL SSR returned no items for '{query}' at store {active_store}. "
+                f"USE_PLAYWRIGHT_SEARCH is disabled and GraphQL/Safari SSR returned no items for '{query}' at store {active_store}. "
                 "Live H-E-B catalog search requires active browser automation or authenticated session; "
                 "heuristic mock catalog fallback has been completely removed."
             )
@@ -409,6 +409,24 @@ class HEBClient:
             "message": "",
         }
 
+        # First, try live macOS Safari warm-up (refreshes reese84 natively without Imperva blocks)
+        try:
+            safari_state = self.harvester.refresh_session_with_safari(
+                target_url="https://www.heb.com/search?q=milk",
+                timeout_seconds=20.0,
+            )
+            if safari_state and safari_state.is_authenticated:
+                self.graphql_client._session_state = safari_state
+                session_result["status"] = "AUTHENTICATED"
+                session_result["authenticated"] = True
+                session_result["message"] = (
+                    f"Live Safari warm-up refreshed session & reese84 "
+                    f"({len(safari_state.cookies)} cookies, Mueller Store #{active_store})."
+                )
+                return session_result
+        except Exception as safari_err:
+            logger.debug(f"Safari warm-up note: {safari_err}")
+
         if not username or not password:
             session_result["status"] = "CREDENTIALS_MISSING"
             session_result["message"] = "HEB_USERNAME or HEB_PASSWORD not set in environment."
@@ -459,7 +477,8 @@ class HEBClient:
         if session_file.is_file():
             try:
                 with open(session_file, "r") as f:
-                    cached_cookies = json.load(f)
+                    raw_cache = json.load(f)
+                cached_cookies = raw_cache.get("cookies", []) if isinstance(raw_cache, dict) else (raw_cache if isinstance(raw_cache, list) else [])
                 if any(c.get("name") in ["sst", "sat", "_session"] for c in cached_cookies):
                     logger.info(f"Authenticated session loaded from cache ({len(cached_cookies)} cookies)")
                     session_result["status"] = "AUTHENTICATED"

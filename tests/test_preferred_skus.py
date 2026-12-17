@@ -27,6 +27,8 @@ from scripts.cache_manager import (
     PreferredSKU,
     PreferredSKUsCache,
     is_food_item,
+    is_household_staple,
+    is_preferred_sku_eligible,
     extract_culinary_info,
     parse_package_size,
     calculate_effective_weight,
@@ -117,7 +119,7 @@ class TestPreferredSKUsEngine(unittest.TestCase):
                 )
 
     def test_non_food_filtering(self):
-        """Verify non-food household items are rejected while food items pass."""
+        """Verify food + recurring household staples are retained while pet/beauty/baby non-grocery items are rejected."""
         food_items = [
             {"display_name": "H-E-B Whole Milk, 1 gal", "category": "Dairy & eggs", "department": "Dairy & eggs"},
             {"display_name": "Fresh Organic Gala Apples", "category": "Fruit & vegetables", "department": "Produce"},
@@ -125,23 +127,51 @@ class TestPreferredSKUsEngine(unittest.TestCase):
             {"display_name": "Chobani Plain Non-Fat Greek Yogurt", "category": "Dairy & eggs", "department": "Dairy"},
         ]
 
-        non_food_items = [
-            {"display_name": "Bounty Select-A-Size Paper Towels, 6 Double Rolls", "category": "Household", "department": "Paper goods"},
-            {"display_name": "Charmin Ultra Soft Toilet Paper, 12 Mega Rolls", "category": "Household", "department": "Paper goods"},
+        household_staples = [
+            {"display_name": "H-E-B Our Finest Invent-A-Size Paper Towels, 6 Double Rolls", "category": "Everyday essentials", "department": "Paper goods"},
+            {"display_name": "Charmin Ultra Soft Toilet Paper 2-ply Bath Tissue, 12 Mega Rolls", "category": "Everyday essentials", "department": "Paper goods"},
             {"display_name": "Glad ForceFlex Tall Kitchen Trash Bags, 40 ct", "category": "Cleaning", "department": "Household"},
             {"display_name": "Dawn Ultra Liquid Dish Soap, 28 oz", "category": "Cleaning", "department": "Household"},
             {"display_name": "Tide PODS Free & Gentle Laundry Detergent, 42 ct", "category": "Cleaning", "department": "Laundry"},
+            {"display_name": "Clorox Disinfecting Wipes, 75 ct", "category": "Cleaning", "department": "Household"},
+            {"display_name": "Reynolds Wrap Heavy Duty Aluminum Foil, 75 sq ft", "category": "Household", "department": "Paper & plastics"},
+        ]
+
+        excluded_non_grocery = [
             {"display_name": "Purina ONE SmartBlend Dry Dog Food, 15 lb", "category": "Pet", "department": "Pet care"},
             {"display_name": "Colgate Total Toothpaste, 4.8 oz", "category": "Beauty", "department": "Personal care"},
-            {"display_name": "Clorox Disinfecting Wipes, 75 ct", "category": "Cleaning", "department": "Household"},
             {"display_name": "Pampers Baby Dry Diapers, Size 4", "category": "Baby", "department": "Baby care"},
         ]
 
         for fi in food_items:
             self.assertTrue(is_food_item(fi), f"Expected food item to pass: {fi['display_name']}")
+            self.assertTrue(is_preferred_sku_eligible(fi))
+            self.assertFalse(is_household_staple(fi))
 
-        for nfi in non_food_items:
-            self.assertFalse(is_food_item(nfi), f"Expected non-food item to be rejected: {nfi['display_name']}")
+        for hs in household_staples:
+            self.assertTrue(is_household_staple(hs), f"Expected household staple match: {hs['display_name']}")
+            self.assertTrue(is_preferred_sku_eligible(hs), f"Expected household staple to be retained: {hs['display_name']}")
+            self.assertTrue(is_food_item(hs, include_household_staples=True))
+            self.assertFalse(is_food_item(hs, include_household_staples=False))
+
+        for excl in excluded_non_grocery:
+            self.assertFalse(is_preferred_sku_eligible(excl), f"Expected non-grocery item to be rejected: {excl['display_name']}")
+            self.assertFalse(is_food_item(excl), f"Expected non-grocery item to be rejected: {excl['display_name']}")
+
+    def test_household_staple_canonical_normalization(self):
+        """Verify recurring household staples normalize to clean canonical keys and aliases."""
+        cases = [
+            ("Charmin Ultra Soft Toilet Paper 2-ply Bath Tissue, 12 Mega Rolls", "toilet paper", ["toilet paper", "bath tissue"]),
+            ("H-E-B Our Finest Invent-A-Size Paper Towels, 6 Double Rolls", "paper towels", ["paper towels", "paper towel"]),
+            ("Glad ForceFlex Tall Kitchen Trash Bags, 40 ct", "trash bags", ["trash bags", "garbage bags"]),
+            ("Cascade Platinum Dishwasher Pods - Fresh Scent, 71 ct", "dish soap", ["dish soap", "dishwasher pods"]),
+            ("H-E-B Uncured Pepperoni Thin Crust Frozen Pizza, 14.15 oz", "pepperoni pizza", ["pepperoni pizza", "frozen pizza"]),
+        ]
+        for title, expected_key, expected_aliases in cases:
+            key, aliases = extract_culinary_info(title)
+            self.assertEqual(key, expected_key)
+            for ea in expected_aliases:
+                self.assertIn(ea, aliases)
 
     def test_package_size_parsing(self):
         """Verify unit_size and unit extraction from various package size formats."""

@@ -95,14 +95,14 @@ python scripts/extract_recipe_media.py "<VIDEO_URL>"
 ### Step 4: H-E-B Catalog Matching & 5-Tier Fallback Cascade
 For each ingredient in `ingredients_to_buy` (or ad-hoc user requests), match against the local H-E-B store catalog using `scripts/heb_client.py`:
 
-- **Tier 0 (Preferred SKU Resolution & Package Size Scaling):** Matches against `cache/preferred_skus.json` (canonical keys and alias arrays) populated from past orders and manual pins. Automatically calculates integer package quantities (e.g. 48 oz recipe volume / 32 oz package -> 2 packages). If in stock, stages directly as Tier 0. If out of stock, smoothly cascades to Tier 1.
+- **Tier 0 (Preferred SKU Resolution & Package Size Scaling):** Matches against `cache/preferred_skus.json` (canonical keys and alias arrays) populated from past orders and manual pins—retaining both food items and recurring household staples (toilet paper, paper towels, trash bags, foil/wrap, dish soap, laundry detergent, disinfecting wipes) while excluding non-grocery specialty items (pet, beauty, baby, electronics, hardware). Automatically calculates integer package quantities (e.g. 48 oz recipe volume / 32 oz package -> 2 packages). If in stock, stages directly as Tier 0. If out of stock, smoothly cascades to Tier 1.
 - **Tier 1 (Exact SKU Match):** Add existing recipe primary SKU if in stock.
 - **Tier 2 (Brand Hierarchy):** If primary is OOS, substitute using `brand_hierarchy` (`H-E-B` → `H-E-B Organics` → `Central Market` → `Mi Tienda` → `Hill Country Fare` → `National Brand`).
 - **Tier 3 (Organic ↔ Conventional Swap):** Swap organic for conventional (or vice-versa) if store has only one in stock.
 - **Tier 4 (Package Size Adjustment / Human Escalation):** Adjust quantities or flag category wipeout as `⚠️ OUT OF STOCK (NEEDS HUMAN CALL)`.
 
-### Step 5: Direct GraphQL Cart Staging & Coupon Clipping (Zero Slow UI Clicks)
-Stage items and clip coupons directly via authenticated GraphQL operations (persisted queries `cartEstimated`, `cartItemV2`, `CouponClip` vendored from `texas-grocery-mcp`) using harvested Chrome CDP (`127.0.0.1:9222`) / `rookiepy` session tokens:
+### Step 5: Direct GraphQL Cart Staging, Safari WAF Fallback & Coupon Clipping
+Stage items and clip coupons directly via authenticated GraphQL operations (`cartEstimated`, `cartItemV2`, `CouponClip` with automatic Apollo APQ full-document fallback) using harvested browser session tokens. When H-E-B's Imperva Anti-Bot WAF challenges HTML SSR search or past-order pages (`HEBWAFChallengeError`), `scripts/heb_graphql.py` automatically escalates to the live macOS Safari adapter (`scripts/safari_heb.py`), which opens a temporary Safari tab, clears Imperva, extracts `__NEXT_DATA__` + `localStorage.reese84`, re-harvests fresh cookies into `cache/heb_session.json`, and closes the temporary tab (preserving existing tabs). If interactive CAPTCHA/2FA blocks Safari, it fails loudly with a `macos-computer-use-kit` escalation hint (zero silent mocks).
 
 ```bash
 # 1. Harvest or refresh live session tokens
@@ -140,13 +140,12 @@ python scripts/heb_client.py --coupon-clip <COUPON_ID> --confirm
 > [!IMPORTANT]
 > **Human-in-the-Loop Checkout Gate:** AGY is strictly prohibited from executing checkout, payment, or delivery/pickup window booking mutations. Cart staging and digital coupon clipping only; Carl always reviews and taps final checkout in the My H-E-B mobile app.
 
-### ⏱️ Recommended Background Cronjob (Daily Session Refresh)
-While H-E-B's short-lived `sat` token rotates every 30 minutes and is auto-refreshed on demand via `sst`, encourage the user to have a daily cronjob (macOS/Linux) or Scheduled Task (`schtasks` on Windows) that refreshes and validates the session once every 24 hours. Offer to install it into their `crontab` for them:
+### ⏱️ Recommended Background Cronjob (Session & SSR WAF Refresh)
+While H-E-B's short-lived `sat` token rotates every 30 minutes and is auto-refreshed on demand via `sst`, H-E-B's Imperva `reese84` token also ages out for HTML SSR endpoints. Run `scripts/cron_refresh_heb_auth.sh` (which validates both GraphQL `cartEstimated` and HTML SSR WAF readiness, refreshing `reese84` via live Safari when needed and logging status to Slack):
 
 ```cron
-0 9 * * * cd /path/to/heb-mcp.skill && .venv/bin/python scripts/heb_client.py --harvest >/dev/null 2>&1
+0 */12 * * * /path/to/heb-mcp.skill/scripts/cron_refresh_heb_auth.sh >> /tmp/heb_auth_cron.log 2>&1
 ```
-*(Or use `scripts/cron_refresh_heb_auth.py` / `scripts/cron_refresh_heb_auth.sh` if Slack notifications are desired.)*
 
 ### Step 6: Recipe Cache Persistence
 Persist the parsed recipe to ensure future runs hit the Hot Path:
