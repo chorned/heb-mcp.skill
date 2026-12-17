@@ -44,16 +44,16 @@ Claude will read [`SKILL.md`](SKILL.md) and walk you through the rest in plain l
 
 ---
 
-## 🔄 Stay Logged In Automatically (Recommended Daily Job)
+## 🔄 Stay Logged In Automatically (Recommended 12-Hour Job)
 
-While H-E-B's short-lived access tokens (`sat`) rotate every 30 minutes, this skill automatically refreshes them on the fly using your persistent session token (`sst`). To keep your underlying session warm so you never have to manually log back in before adding groceries, **have your AI set up a simple background job** that refreshes your token once every 24 hours.
+While H-E-B's short-lived access tokens (`sat`) rotate every 30 minutes and refresh automatically via `sst`, H-E-B's Imperva anti-bot token (`reese84`) also ages out for HTML catalog search and past-order routes. To keep both GraphQL auth and SSR WAF readiness warm automatically, **have your AI set up the 12-hour refresh job** (`scripts/cron_refresh_heb_auth.sh` → `scripts/cron_refresh_heb_auth.py`):
 
 You can just tell Claude Code:
-> *"Set up a daily cronjob (or Scheduled Task on Windows) to refresh my H-E-B session token every 24 hours."*
+> *"Set up the 12-hour cronjob using `scripts/cron_refresh_heb_auth.sh` to keep my H-E-B auth and SSR WAF session warm."*
 
-Or if you prefer adding it yourself on macOS/Linux via `crontab -e`:
+Or add it directly via `crontab -e`:
 ```cron
-0 9 * * * cd /path/to/heb-mcp.skill && .venv/bin/python scripts/heb_client.py --harvest >/dev/null 2>&1
+0 */12 * * * /path/to/heb-mcp.skill/scripts/cron_refresh_heb_auth.sh >> /tmp/heb_auth_cron.log 2>&1
 ```
 
 ---
@@ -68,6 +68,17 @@ Or if you prefer adding it yourself on macOS/Linux via `crontab -e`:
   * **Apply Coupons:** Search and clip digital H-E-B coupons directly to your account.
   * **Smart Pantry Suggestions:** Intelligently identifies items likely already in your pantry (spices, oils, condiments) and suggests skipping them so you don't buy duplicates.
 * **Preferred Brand, Household Staples & Recipe Caching:** Learns your favorite brands and package sizes from your past H-E-B orders—including both food items and recurring household staples (toilet paper, paper towels, trash bags, foil/wrap, dish soap, laundry detergent, disinfecting wipes)—and caches them locally alongside parsed recipes. Your preferred brands are always selected first, and temporary out-of-stock substitutions never overwrite your saved favorites unless you ask to make a swap permanent.
+
+---
+
+## 🧱 Architecture & Key Modules
+
+* **`scripts/safari_heb.py` (`fetch_page_via_safari`, `refresh_heb_in_safari`):** macOS Safari adapter (`osascript` + `AllowJavaScriptFromAppleEvents = 1`) that opens a temporary Safari tab (keeping existing tabs intact), waits for Imperva `reese84` clearance and `__NEXT_DATA__`, extracts `__NEXT_DATA__` + `localStorage.reese84`, closes only the temporary tab, and surfaces a `macos-computer-use-kit` escalation hint if interactive verification blocks clearance.
+* **`scripts/cdp_harvester.py` (`is_reese84_valid`, `record_safari_refresh`, `refresh_session_with_safari`):** Harvests Safari/Chrome cookies, enforces real expiry metadata checks on `reese84` (never trusting raw cookie presence alone), and syncs refreshed tokens into `cache/heb_session.json`.
+* **`scripts/cron_refresh_heb_auth.py` / `scripts/cron_refresh_heb_auth.sh`:** 12-hour runner validating both GraphQL (`cartEstimated`) and HTML SSR WAF readiness (`check_ssr_waf_readiness()`), refreshing `reese84` via Safari when needed and logging to Slack.
+* **`scripts/heb_graphql.py` (`_fetch_ssr_html_with_safari_fallback`) & `scripts/heb_client.py`:** Direct GraphQL cart/coupon operations with Apollo APQ full-document fallback (`scripts/heb_queries.py`), plus automatic Safari WAF fallback across `product_search`, paginated `fetch_buy_it_again_items`, and `fetch_past_orders`.
+* **`scripts/cache_manager.py` (`is_household_staple`, `is_preferred_sku_eligible`):** Syncs Buy-It-Again and past orders into `cache/preferred_skus.json`, retaining food items and recurring household staples (toilet paper, paper towels, trash bags, foil/wrap, dish soap, laundry detergent, disinfecting wipes) while excluding non-grocery specialty categories.
+* **Tests (`tests/test_safari_fallback.py`, `tests/test_preferred_skus.py`, etc.):** Run `.venv/bin/python -m unittest discover tests` for full verification.
 
 ---
 

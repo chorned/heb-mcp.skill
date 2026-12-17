@@ -40,7 +40,7 @@ When a user asks you to set up this project, handle the technical steps for them
    python scripts/cache_manager.py update-preferred-skus
    python tests/test_skill_setup.py
    ```
-4. **Set up automatic daily token refresh cronjob:** Strongly encourage the user to let you install a recurring 24-hour cronjob (`0 9 * * * cd <REPO_PATH> && .venv/bin/python scripts/heb_client.py --harvest >/dev/null 2>&1`) so their H-E-B session stays warm automatically.
+4. **Set up automatic session & SSR WAF refresh cronjob:** Strongly encourage the user to let you install a recurring 12-hour cronjob (`0 */12 * * * <REPO_PATH>/scripts/cron_refresh_heb_auth.sh >> /tmp/heb_auth_cron.log 2>&1`) so both their GraphQL `sat`/`sst` session and Imperva `reese84` SSR token stay warm automatically.
 
 ---
 
@@ -58,9 +58,9 @@ When a user asks you to set up this project, handle the technical steps for them
 4. **Kid-Friendly Preparation Split:**
    - When `kid_friendly_split` is enabled, decouple capsaicin/heat (`sriracha`, `chili flakes`, `cayenne`, `jalapeños`) from the base skillet. Keep the main vessel mild, plate the child's portion first, and season adult portions at the end.
    - Add reminders to cut proteins and choking hazards into 1/2-inch bite-sized cubes.
-5. **Automated Token Refresh (Daily Cronjob Encouragement):**
-   - While H-E-B's short-lived session access token (`sat`) rotates every 30 minutes, `heb_graphql.py` automatically refreshes it on demand using the long-lived session token (`sst`).
-   - During initial setup or after harvesting/refreshing a session, **proactively encourage the user to let you set up an automated 24-hour cronjob** that keeps their underlying H-E-B session and anti-bot token (`reese84`) validated in the background so they don't have to manually log back in before grocery runs.
+5. **Automated Token & SSR WAF Refresh (12-Hour Cronjob):**
+   - While H-E-B's short-lived session access token (`sat`) rotates every 30 minutes and `heb_graphql.py` automatically refreshes it on demand via `sst`, H-E-B's Imperva `reese84` token also ages out for HTML SSR endpoints.
+   - During initial setup or after harvesting a session, **proactively encourage installing the 12-hour `scripts/cron_refresh_heb_auth.sh` cronjob**, which validates both GraphQL (`cartEstimated`) and HTML SSR WAF readiness (`check_ssr_waf_readiness()`) and refreshes `reese84` via live Safari when challenged.
 
 ---
 
@@ -184,6 +184,17 @@ Scaled for 2 Adults + 1 Kid (~2.5 servings)
 📱 Next Step:
 Reply if you want to add a pantry item (e.g. "add soy sauce") or swap a brand. Otherwise, open the My H-E-B app to review and tap checkout!
 ```
+
+---
+
+## 🧱 Architecture & Key Modules
+
+- **`scripts/safari_heb.py` (`fetch_page_via_safari`, `refresh_heb_in_safari`):** Reusable macOS Safari browser adapter using `osascript` + `AllowJavaScriptFromAppleEvents = 1`. Opens a temporary Safari tab (keeping existing tabs intact and restoring focus), waits for Imperva `reese84` clearance and `__NEXT_DATA__` readiness, extracts `__NEXT_DATA__` + `localStorage.reese84`, and closes only the temporary tab. Emits a `macos-computer-use-kit` escalation hint if interactive verification blocks clearance.
+- **`scripts/cdp_harvester.py` (`is_reese84_valid`, `record_safari_refresh`, `refresh_session_with_safari`):** Harvests Safari/Chrome cookies (`sat`, `sst`, `reese84`). Strictly validates `reese84` expiry via `localStorage` `renewTime`/`renewInSec` or `reese84_meta` cookie-hash TTL (never trusting raw cookie presence alone) and syncs refreshed `localStorage.reese84` tokens into `cache/heb_session.json`.
+- **`scripts/cron_refresh_heb_auth.py` / `scripts/cron_refresh_heb_auth.sh`:** 12-hour scheduled runner that validates both GraphQL (`cartEstimated`) and HTML SSR WAF readiness via `check_ssr_waf_readiness()`, refreshing `reese84` through live Safari when challenged and posting status to Slack.
+- **`scripts/heb_graphql.py` (`_fetch_ssr_html_with_safari_fallback`, `check_ssr_waf_readiness`) & `scripts/heb_client.py`:** Direct GraphQL cart/coupon engine with Apollo APQ full-document fallback (`scripts/heb_queries.py`), plus automatic Safari WAF fallback for `product_search`, paginated `fetch_buy_it_again_items`, and `fetch_past_orders` (superseding headless Playwright on Imperva blocks).
+- **`scripts/cache_manager.py` (`is_household_staple`, `is_preferred_sku_eligible`, `update_preferred_skus`):** Syncs Buy-It-Again and past orders into `cache/preferred_skus.json` with time-decay ranking, retaining both food items and recurring household staples (toilet paper, paper towels, trash bags, foil/wrap, dish soap, laundry detergent, disinfecting wipes) while excluding non-grocery specialty items (pet, beauty, baby, hardware).
+- **Verification Suite (`tests/test_safari_fallback.py`, `tests/test_preferred_skus.py`):** Run `.venv/bin/python -m unittest discover tests` to validate Safari fallback, `reese84` expiry checks, household staple retention, and core pipeline modules.
 
 ---
 
